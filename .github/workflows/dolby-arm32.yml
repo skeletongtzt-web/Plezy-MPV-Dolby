@@ -1,0 +1,134 @@
+name: Plezy V10.1 - Dolby AC3 ARM32
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/dolby-arm32.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dolby-arm32
+  cancel-in-progress: false
+
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Fetch original pinned source and enable AC3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p resultado
+          git clone --no-checkout https://github.com/edde746/mpv-build.git upstream
+          git -C upstream checkout --detach 6dbda06021b128b7adc30161bf7870977e575135
+          test "$(git -C upstream rev-parse HEAD)" = 6dbda06021b128b7adc30161bf7870977e575135
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('upstream/platforms/android/scripts/ffmpeg.sh')
+          s = p.read_text()
+          line = next((l for l in s.splitlines() if '--disable-{muxers,encoders,devices,filters}' in l), None)
+          assert line is not None and s.count(line) == 1 and '--enable-encoder=' not in s
+          assert '--enable-muxer=spdif' in s
+          addition = '\t--enable-encoder=ac3,ac3_fixed ' + chr(92)
+          p.write_text(s.replace(line, line + '\n' + addition, 1))
+          PY
+          git -C upstream diff -- platforms/android/scripts/ffmpeg.sh | tee resultado/ffmpeg-ac3.diff
+          git -C upstream rev-parse HEAD > resultado/source-revision.txt
+      - name: Build pinned MPV and FFmpeg for ARM32
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee resultado/compilacion-nativa.log) 2>&1
+          cd upstream
+          bash platforms/android/include/download-sdk.sh
+          bash platforms/android/download.sh
+          bash platforms/android/build.sh --arch armv7l
+          bash platforms/android/package.sh --arch armv7l
+          bash scripts/test_build_date.sh dist/release/libmpv-android-armeabi-v7a.tar.gz
+      - name: Merge ARM32 libraries into verified original AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-all-errors 'https://github.com/edde746/mpv-build/releases/download/binaries-f78e66727714/mpv-android-d633bbc71269.aar' -o original.aar
+          echo '4bf8a9720bfdec00cb854fc73095ee3d322afc3caaa66d6322ad1dd4abc69df7  original.aar' | sha256sum -c -
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, tarfile, zipfile
+          root = pathlib.Path('resultado')
+          tar = pathlib.Path('upstream/dist/release/libmpv-android-armeabi-v7a.tar.gz')
+          original = pathlib.Path('original.aar')
+          out = root / 'mpv-android-dolby-arm32.aar'
+          arm = 'jni/armeabi-v7a/'
+          libs = {'libmpv.so','libavcodec.so','libavdevice.so','libavfilter.so','libavformat.so','libavutil.so','libswresample.so','libswscale.so'}
+          def sha(p):
+              with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+          new = {}
+          with tarfile.open(tar,'r:gz') as t:
+              for n in sorted(libs):
+                  matches = [m for m in t.getmembers() if pathlib.PurePosixPath(m.name).name == n and m.isfile()]
+                  assert len(matches) == 1, (n,len(matches))
+                  b = t.extractfile(matches[0]).read()
+                  assert b[:6] == b'\x7fELF\x01\x01' and int.from_bytes(b[18:20],'little') == 40, n
+                  new[arm+n] = b
+              for m in t.getmembers():
+                  if m.isfile() and pathlib.PurePosixPath(m.name).parts[0] == 'licenses':
+                      p = root / m.name
+                      assert '..' not in pathlib.PurePosixPath(m.name).parts
+                      p.parent.mkdir(parents=True, exist_ok=True)
+                      p.write_bytes(t.extractfile(m).read())
+          cfgs = re.findall(rb'--target-os=android[^\x00\r\n]{30,8192}', new[arm+'libavcodec.so'])
+          assert cfgs, 'Missing FFmpeg configuration'
+          cfg = cfgs[0].decode('ascii','replace')
+          assert re.search(r'--enable-encoder=[\x27\x22]?ac3,ac3_fixed[\x27\x22]?(?:\s|$)',cfg), cfg
+          assert '--enable-muxer=spdif' in cfg
+          assert b'lavcac3enc' in new[arm+'libmpv.so']
+          with zipfile.ZipFile(original) as a, zipfile.ZipFile(out,'w') as z:
+              names = a.namelist()
+              assert len(names) == len(set(names)) and a.testzip() is None
+              assert set(new).issubset(names)
+              assert {'classes.jar',arm+'libplayer.so',arm+'libc++_shared.so'}.issubset(names)
+              for info in a.infolist():
+                  z.writestr(info, new[info.filename] if info.filename in new else a.read(info))
+          with zipfile.ZipFile(original) as a, zipfile.ZipFile(out) as z:
+              assert z.testzip() is None and set(a.namelist()) == set(z.namelist())
+              for n in z.namelist():
+                  if n not in new: assert a.read(n) == z.read(n), n
+              assert a.read(arm+'libavcodec.so') != z.read(arm+'libavcodec.so')
+          report = dict(source='https://github.com/edde746/mpv-build/tree/6dbda06021b128b7adc30161bf7870977e575135',
+                        original_sha256=sha(original), experimental_sha256=sha(out),
+                        changed_arm32_libraries=sorted(new), ffmpeg_config=cfg,
+                        on_device_validation=False, note='AAR only, not an APK; ac3_fixed selection is not yet implemented.')
+          (root/'informe-nativo.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+          ls -lh resultado/mpv-android-dolby-arm32.aar
+      - name: Upload experimental AAR and verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: Plezy-V10-1-MPV-AC3-ARM32
+          path: |
+            resultado/mpv-android-dolby-arm32.aar
+            resultado/informe-nativo.json
+            resultado/ffmpeg-ac3.diff
+            resultado/source-revision.txt
+            resultado/licenses/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Plezy-V10-1-registro
+          path: |
+            resultado/compilacion-nativa.log
+            resultado/ffmpeg-ac3.diff
+            resultado/source-revision.txt
+          if-no-files-found: warn
+          retention-days: 14
